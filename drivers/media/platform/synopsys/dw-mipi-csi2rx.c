@@ -399,8 +399,20 @@ static int dw_mipi_csi2rx_start(struct dw_mipi_csi2rx_device *csi2)
 		break;
 
 	case V4L2_MBUS_CSI2_CPHY:
-		/* TODO: implement CPHY configuration */
-		return -EOPNOTSUPP;
+		if (lanes > 3)
+			return -EINVAL;
+
+		/* No C-PHY options exist; the PHY takes rate and trio count. */
+		memset(&opts, 0, sizeof(opts));
+		opts.mipi_dphy.hs_clk_rate = link_freq * 2;
+		opts.mipi_dphy.lanes = lanes;
+
+		ret = phy_configure(csi2->phy, &opts);
+		if (ret)
+			return ret;
+
+		control |= SW_CPHY_EN(1);
+		break;
 	default:
 		return -EINVAL;
 	}

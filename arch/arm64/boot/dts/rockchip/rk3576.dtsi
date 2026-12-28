@@ -1361,6 +1361,10 @@
 
 				vicap_mipi0: port@1 {
 					reg = <0x1>;
+
+					vicap_mipi0_input: endpoint {
+						remote-endpoint = <&csi0_output>;
+					};
 				};
 
 				vicap_mipi1: port@2 {
@@ -1403,6 +1407,37 @@
 			rockchip,disable-mmu-reset;
 			#iommu-cells = <0>;
 			status = "disabled";
+		};
+
+		csi0: csi@27c80000 {
+			compatible = "rockchip,rk3576-mipi-csi2", "rockchip,rk3568-mipi-csi2";
+			reg = <0x0 0x27c80000 0x0 0x10000>;
+			interrupts = <GIC_SPI 312 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 313 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "err1", "err2";
+			clocks = <&cru PCLK_CSI_HOST_0>, <&cru ICLK_CSIHOST0>;
+			clock-names = "per", "pixel";
+			phys = <&mipidcphy PHY_DIRECTION_RX>;
+			power-domains = <&power RK3576_PD_VI>;
+			resets = <&cru SRST_P_CSI_HOST_0>;
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				csi0_in: port@0 {
+					reg = <0>;
+				};
+
+				csi0_out: port@1 {
+					reg = <1>;
+
+					csi0_output: endpoint {
+						remote-endpoint = <&vicap_mipi0_input>;
+					};
+				};
+			};
 		};
 
 		csi1: csi@27c90000 {

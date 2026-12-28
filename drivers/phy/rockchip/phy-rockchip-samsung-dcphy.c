@@ -270,6 +270,7 @@
 #define SEL_ESCPOL		BIT(11)
 #define LP_HYS_SW(x)		FIELD_PREP(GENMASK(5, 4), x)
 #define LP_HYS_100MV		LP_HYS_SW(3)
+#define COMBO_SD0_ANA_CON6	0x0c20
 #define COMBO_SD0_ANA_CON7	0x0c24
 #define CLK_DBL_CTRL(x)		FIELD_PREP(GENMASK(7, 6), x)
 #define COMBO_SD0_TIME_CON0	0x0c30
@@ -279,7 +280,10 @@
 #define COMBO_SD0_TIME_CON1	0x0c34
 #define T_ERR_SOT_SYNC_MASK	GENMASK(7, 0)
 #define T_ERR_SOT_SYNC(x)	FIELD_PREP(T_ERR_SOT_SYNC_MASK, x)
+#define COMBO_SD0_DESKEW_CON0	0x0c40
 #define COMBO_SD0_DESKEW_CON2	0x0c48
+#define COMBO_SD0_CRC_CON1	0x0c64
+#define COMBO_SD0_CRC_CON2	0x0c68
 #define SKEW_CAL_CLK_COARSE_SET(x) FIELD_PREP(GENMASK(4, 0), x)
 #define COMBO_SD1_GNR_CON0	0x0d00
 #define COMBO_SD1_GNR_CON1	0x0d04
@@ -342,6 +346,7 @@ struct hs_drv_res_cfg {
 struct samsung_mipi_dcphy_plat_data {
 	const struct hs_drv_res_cfg *dphy_hs_drv_res_cfg;
 	u32 dphy_tx_max_lane_kbps;
+	bool cphy_rx_deskew;
 };
 
 struct samsung_mipi_phy {
@@ -1274,6 +1279,139 @@ err_lane_disable:
 	return ret;
 }
 
+/*
+ * C-PHY receiver values taken from the rk3576 vendor kernel. A trio uses
+ * the registers of the combo data lane with the same number, at a stride
+ * of 0x100 from data lane 0. There is no clock lane.
+ */
+#define CPHY_RX_MAX_TRIOS	3
+#define CPHY_RX_TRIO(reg, i)	((reg) + (i) * 0x100)
+
+static const struct samsung_mipi_dphy_rx_hsfreq_range
+samsung_mipi_cphy_rx_hsfreq_ranges[] = {
+	{ 500, 0x102 }, { 990, 0x002 }, { 2500, 0x001 },
+};
+
+static int samsung_mipi_cphy_rx_lookup_hsfreq(u32 lane_mbps, u16 *cfg_bit)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(samsung_mipi_cphy_rx_hsfreq_ranges); i++) {
+		if (lane_mbps <= samsung_mipi_cphy_rx_hsfreq_ranges[i].range_h_mbps) {
+			*cfg_bit = samsung_mipi_cphy_rx_hsfreq_ranges[i].cfg_bit;
+			return 0;
+		}
+	}
+
+	return -ERANGE;
+}
+
+static void samsung_mipi_cphy_rx_config(struct samsung_mipi_dcphy *samsung)
+{
+	struct samsung_mipi_phy *rx = &samsung->rx;
+	u32 lane_mbps = div64_ul(rx->hs_clk_rate, USEC_PER_SEC);
+	unsigned int i;
+
+	for (i = 0; i < rx->lanes; i++) {
+		regmap_write(samsung->regmap,
+			     CPHY_RX_TRIO(COMBO_SD0_ANA_CON1, i), 0x8000);
+		regmap_write(samsung->regmap,
+			     CPHY_RX_TRIO(COMBO_SD0_ANA_CON2, i), 0x5);
+		regmap_write(samsung->regmap,
+			     CPHY_RX_TRIO(COMBO_SD0_ANA_CON3, i), 0x600);
+		regmap_write(samsung->regmap,
+			     CPHY_RX_TRIO(COMBO_SD0_ANA_CON6, i), 0x608);
+		regmap_write(samsung->regmap,
+			     CPHY_RX_TRIO(COMBO_SD0_ANA_CON7, i), 0x40);
+		regmap_write(samsung->regmap,
+			     CPHY_RX_TRIO(COMBO_SD0_CRC_CON1, i), 0x1500);
+		regmap_write(samsung->regmap,
+			     CPHY_RX_TRIO(COMBO_SD0_CRC_CON2, i), 0x30);
+		if (lane_mbps >= 3000 && samsung->pdata->cphy_rx_deskew)
+			regmap_write(samsung->regmap,
+				     CPHY_RX_TRIO(COMBO_SD0_DESKEW_CON0, i),
+				     BIT(0));
+
+		regmap_update_bits(samsung->regmap, rx_lane_time_con0[i],
+				   T_HS_SETTLE_MASK | SETTLE_CLK_SEL,
+				   rx->hsfreq_cfg);
+		regmap_update_bits(samsung->regmap, rx_lane_time_con1[i],
+				   T_ERR_SOT_SYNC_MASK, T_ERR_SOT_SYNC(0x32));
+	}
+}
+
+static void samsung_mipi_cphy_rx_lane_disable(struct samsung_mipi_dcphy *samsung)
+{
+	unsigned int i;
+
+	for (i = 0; i < samsung->rx.lanes; i++)
+		regmap_update_bits(samsung->regmap, rx_data_lane_gnr_con0[i],
+				   PHY_ENABLE, 0);
+}
+
+static int samsung_mipi_cphy_rx_lane_enable(struct samsung_mipi_dcphy *samsung)
+{
+	unsigned int i;
+	u32 sts;
+	int ret;
+
+	for (i = 0; i < samsung->rx.lanes; i++) {
+		regmap_write(samsung->regmap, rx_data_lane_gnr_con1[i],
+			     T_PHY_READY(0x1450));
+		regmap_update_bits(samsung->regmap, rx_data_lane_gnr_con0[i],
+				   PHY_ENABLE, PHY_ENABLE);
+	}
+
+	for (i = 0; i < samsung->rx.lanes; i++) {
+		ret = regmap_read_poll_timeout(samsung->regmap,
+					       rx_data_lane_gnr_con0[i],
+					       sts, sts & PHY_READY,
+					       200, 2000);
+		if (ret) {
+			dev_err(samsung->dev, "RX trio %u not ready\n", i);
+			samsung_mipi_cphy_rx_lane_disable(samsung);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+static int samsung_mipi_cphy_rx_power_on(struct samsung_mipi_dcphy *samsung)
+{
+	struct samsung_mipi_phy *rx = &samsung->rx;
+	int ret;
+
+	if (!rx->hs_clk_rate || !rx->lanes || rx->lanes > CPHY_RX_MAX_TRIOS)
+		return -EINVAL;
+
+	regmap_write(samsung->grf_regmap, MIPI_DCPHY_GRF_CON0, S_CPHY_MODE);
+
+	reset_control_assert(rx->phy_rst);
+
+	regmap_update_bits(samsung->regmap, BIAS_CON4,
+			   I_MUX_SEL_MASK, I_MUX_530MV);
+	samsung_mipi_cphy_rx_config(samsung);
+	ret = samsung_mipi_cphy_rx_lane_enable(samsung);
+
+	reset_control_deassert(rx->phy_rst);
+
+	return ret;
+}
+
+static int samsung_mipi_cphy_rx_power_off(struct samsung_mipi_dcphy *samsung)
+{
+	reset_control_assert(samsung->rx.phy_rst);
+
+	samsung_mipi_cphy_rx_lane_disable(samsung);
+
+	reset_control_deassert(samsung->rx.phy_rst);
+
+	usleep_range(500, 1000);
+
+	return 0;
+}
+
 static void samsung_mipi_dcphy_bias_block_enable(struct samsung_mipi_dcphy *samsung)
 {
 	regmap_write(samsung->regmap, BIAS_CON0, I_DEV_DIV_6 | I_RES_100_2UA);
@@ -1871,7 +2009,12 @@ static int samsung_mipi_dcphy_rx_configure(struct phy *phy,
 	u32 lane_mbps = div64_ul(opts->mipi_dphy.hs_clk_rate, USEC_PER_SEC);
 	int ret;
 
-	ret = samsung_mipi_dphy_rx_lookup_hsfreq(lane_mbps, &rx->hsfreq_cfg);
+	if (samsung->type == PHY_TYPE_CPHY)
+		ret = samsung_mipi_cphy_rx_lookup_hsfreq(lane_mbps,
+							 &rx->hsfreq_cfg);
+	else
+		ret = samsung_mipi_dphy_rx_lookup_hsfreq(lane_mbps,
+							 &rx->hsfreq_cfg);
 	if (ret) {
 		dev_err(samsung->dev, "unsupported RX data rate %u Mbps\n",
 			lane_mbps);
@@ -1891,8 +2034,9 @@ static int samsung_mipi_dcphy_rx_power_on(struct phy *phy)
 	switch (samsung->type) {
 	case PHY_TYPE_DPHY:
 		return samsung_mipi_dphy_rx_power_on(samsung);
+	case PHY_TYPE_CPHY:
+		return samsung_mipi_cphy_rx_power_on(samsung);
 	default:
-		/* CPHY part to be implemented later */
 		return -EOPNOTSUPP;
 	}
 }
@@ -1904,8 +2048,9 @@ static int samsung_mipi_dcphy_rx_power_off(struct phy *phy)
 	switch (samsung->type) {
 	case PHY_TYPE_DPHY:
 		return samsung_mipi_dphy_rx_power_off(samsung);
+	case PHY_TYPE_CPHY:
+		return samsung_mipi_cphy_rx_power_off(samsung);
 	default:
-		/* CPHY part to be implemented later */
 		return -EOPNOTSUPP;
 	}
 }
@@ -2118,6 +2263,7 @@ static const struct hs_drv_res_cfg rk3588_dphy_hs_drv_res_cfg = {
 static const struct samsung_mipi_dcphy_plat_data rk3576_samsung_mipi_dcphy_plat_data = {
 	.dphy_hs_drv_res_cfg = &rk3576_dphy_hs_drv_res_cfg,
 	.dphy_tx_max_lane_kbps = 2500000L,
+	.cphy_rx_deskew = true,
 };
 
 static const struct samsung_mipi_dcphy_plat_data rk3588_samsung_mipi_dcphy_plat_data = {

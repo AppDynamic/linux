@@ -105,6 +105,15 @@ void rkcif_stream_pingpong(struct rkcif_stream *stream)
 static int rkcif_stream_init_buffers(struct rkcif_stream *stream)
 {
 	struct v4l2_pix_format_mplane *pix = &stream->pix;
+	const struct rkcif_output_fmt *fmt;
+	unsigned int planes = pix->num_planes;
+
+	/* a non-mplane format keeps all of its planes in the one buffer */
+	if (planes == 1) {
+		fmt = rkcif_stream_find_output_fmt(stream, true,
+						   pix->pixelformat);
+		planes = fmt->cplanes;
+	}
 
 	stream->dummy.size = pix->num_planes * pix->plane_fmt[0].sizeimage;
 	stream->dummy.vaddr =
@@ -114,10 +123,11 @@ static int rkcif_stream_init_buffers(struct rkcif_stream *stream)
 	if (!stream->dummy.vaddr)
 		return -ENOMEM;
 
-	for (unsigned int i = 1; i < pix->num_planes; i++)
+	for (unsigned int i = 1; i < planes; i++)
 		stream->dummy.buffer.buff_addr[i] =
 			stream->dummy.buffer.buff_addr[i - 1] +
-			pix->plane_fmt[i - 1].bytesperline * pix->height;
+			pix->plane_fmt[pix->num_planes == 1 ? 0 : i - 1]
+				.bytesperline * pix->height;
 
 	stream->buffers[0] = rkcif_stream_pop_buffer(stream);
 	if (!stream->buffers[0])
